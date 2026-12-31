@@ -67,7 +67,7 @@ impl Registry {
     pub(crate) fn scan(base: Option<&Path>) -> Self {
         #[cfg(target_os = "linux")]
         {
-            use rustix::fs::{Dir, Mode, OFlags, ResolveFlags, open, openat2};
+            use rustix::fs::{Dir, Mode, OFlags, open};
             let mut registry = Self::default();
             let Some(base) = base else {
                 return registry;
@@ -78,12 +78,11 @@ impl Registry {
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
                     Mode::empty(),
                 )?;
-                let ui = openat2(
+                let ui = open_beneath(
                     &base,
                     "ui",
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                     Mode::empty(),
-                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
                 )?;
                 Ok(ui)
             };
@@ -146,12 +145,11 @@ impl Registry {
                         registry.entries.push(unusable("保留名，不会挂载"));
                         continue;
                     }
-                    match openat2(
+                    match open_beneath(
                         &ui,
                         name,
                         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                         Mode::empty(),
-                        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
                     ) {
                         Ok(fd) => {
                             let (mounted, kind, info, reason) = match inspect(&fd) {
@@ -372,6 +370,105 @@ impl Registry {
     }
 }
 
+/// Opens `path` beneath `dirfd` without allowing the lookup to escape that
+/// directory or to follow a symlink.
+///
+/// Linux 5.6 added `openat2()` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`.
+/// Kernels before 5.6 (for example the 5.4 kernel used by some router
+/// firmwares) return `ENOSYS` for it, so fall back to opening each path
+/// component with `openat(..., O_NOFOLLOW)` when that happens. The fallback
+/// rejects absolute paths and `..` components itself, opens every intermediate
+/// component as a non-symlink directory, and opens the final component without
+/// following a symlink, which gives the same containment guarantees for the
+/// single-component names and relative asset paths used by the UI registry.
+#[cfg(target_os = "linux")]
+fn open_beneath(
+    dirfd: &std::os::fd::OwnedFd,
+    path: &str,
+    oflags: rustix::fs::OFlags,
+    mode: rustix::fs::Mode,
+) -> Result<std::os::fd::OwnedFd, rustix::io::Errno> {
+    use rustix::fs::{ResolveFlags, openat2};
+
+    match openat2(
+        dirfd,
+        path,
+        oflags,
+        mode,
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    ) {
+        Err(rustix::io::Errno::NOSYS) => open_beneath_fallback(dirfd, path, oflags, mode),
+        result => result,
+    }
+}
+
+/// `openat()`-only implementation of [`open_beneath`] for kernels without
+/// `openat2()`. Returns the same kind of errors the kernel would return where
+/// possible (`XDEV`/`EXDEV` when the path attempts to leave the starting directory,
+/// `ELOOP` from `O_NOFOLLOW` for symlinks, `ENOTDIR` for a non-directory
+/// intermediate component).
+#[cfg(target_os = "linux")]
+fn open_beneath_fallback(
+    dirfd: &std::os::fd::OwnedFd,
+    path: &str,
+    oflags: rustix::fs::OFlags,
+    mode: rustix::fs::Mode,
+) -> Result<std::os::fd::OwnedFd, rustix::io::Errno> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+
+    if path.is_empty() {
+        return Err(Errno::NOENT);
+    }
+    // An absolute path cannot be resolved beneath the starting directory, and
+    // `..` could climb out of it. Both are rejected before touching the
+    // filesystem, as RESOLVE_BENEATH would do.
+    if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return Err(Errno::XDEV);
+    }
+
+    let trailing_slash = path.ends_with('/');
+    let trailing_dot = path == "." || path.ends_with("/.");
+    let components: Vec<&str> = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+
+    // The path names the starting directory itself (for example "." from
+    // read_file's empty relative path, or "." / "./" from a caller).
+    if components.is_empty() {
+        let mut flags = oflags | OFlags::NOFOLLOW;
+        if trailing_slash || trailing_dot {
+            flags |= OFlags::DIRECTORY;
+        }
+        return openat(dirfd, ".", flags, mode);
+    }
+
+    let last = components.len() - 1;
+    let mut current: Option<std::os::fd::OwnedFd> = None;
+    for (index, component) in components.iter().enumerate() {
+        let parent = current.as_ref().unwrap_or(dirfd);
+        if index == last {
+            let mut flags = oflags | OFlags::NOFOLLOW;
+            if trailing_slash || trailing_dot {
+                flags |= OFlags::DIRECTORY;
+            }
+            return openat(parent, *component, flags, mode);
+        }
+        // Intermediate components must be real directories and must not be
+        // symlinks; keeping the FD pins each directory against renames while
+        // the next component is resolved relative to it.
+        let next = openat(
+            parent,
+            *component,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        current = Some(next);
+    }
+    unreachable!("components is non-empty and the last component returns above")
+}
+
 /// What the pinned directory of one `ui/<name>` holds.
 #[cfg(target_os = "linux")]
 enum Inspection {
@@ -385,15 +482,14 @@ enum Inspection {
 /// 64 KiB) and, when there is one, judges it and checks that `index.html` is a regular file.
 #[cfg(target_os = "linux")]
 fn inspect(root: &std::os::fd::OwnedFd) -> Inspection {
-    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    use rustix::fs::{Mode, OFlags};
     use std::io::Read;
     let open = |name: &str| {
-        openat2(
+        open_beneath(
             root,
             name,
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         )
         .map(std::fs::File::from)
     };
@@ -481,15 +577,14 @@ fn read_file(
     head: bool,
     sender: mpsc::Sender<Event>,
 ) {
-    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    use rustix::fs::{Mode, OFlags};
     use std::io::Read;
     let open = |path: &str| {
-        openat2(
-            &*root,
+        open_beneath(
+            root.as_ref(),
             path,
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         )
     };
     let path = if relative.is_empty() { "." } else { relative };
@@ -980,5 +1075,84 @@ mod tests {
         for root in [missing, refused, linked] {
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn legacy_openat_fallback_serves_files_and_refuses_escapes() {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::io::Read;
+
+        let root = std::env::temp_dir().join(format!("atomdns-ui-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ui/main/assets")).unwrap();
+        std::fs::write(root.join("ui/main/index.html"), "INDEX").unwrap();
+        std::fs::write(root.join("ui/main/assets/app.js"), "APP").unwrap();
+        std::fs::write(root.join("secret.txt"), "SECRET").unwrap();
+        std::os::unix::fs::symlink(root.join("secret.txt"), root.join("ui/main/link.txt")).unwrap();
+        std::os::unix::fs::symlink(root.join("ui/main/assets"), root.join("ui/main/linkdir"))
+            .unwrap();
+
+        let root_fd = open(
+            &root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .unwrap();
+
+        let open = |relative: &str| {
+            open_beneath_fallback(
+                &root_fd,
+                relative,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        };
+        let read = |relative: &str| -> String {
+            let mut file = std::fs::File::from(open(relative).unwrap());
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            text
+        };
+
+        assert_eq!(read("ui/main/index.html"), "INDEX");
+        assert_eq!(read("ui/main/assets/app.js"), "APP");
+        assert_eq!(read("./ui/main//assets/./app.js"), "APP");
+        // A trailing slash opens the directory itself.
+        let dir = open_beneath_fallback(
+            &root_fd,
+            "ui/main/assets/",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        drop(dir);
+        // "." opens the pinned starting directory.
+        let dot = open_beneath_fallback(
+            &root_fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        drop(dot);
+
+        assert!(matches!(
+            open("ui/main/link.txt"),
+            Err(rustix::io::Errno::LOOP)
+        ));
+        // An intermediate symlink is refused as well; Linux may report it as
+        // ENOTDIR (because O_DIRECTORY was requested) rather than ELOOP.
+        assert!(open("ui/main/linkdir/app.js").is_err());
+        assert!(matches!(
+            open("ui/../secret.txt"),
+            Err(rustix::io::Errno::XDEV)
+        ));
+        assert!(matches!(open("/etc/passwd"), Err(rustix::io::Errno::XDEV)));
+        assert!(matches!(
+            open("ui/main/index.html/app.js"),
+            Err(rustix::io::Errno::NOTDIR)
+        ));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
